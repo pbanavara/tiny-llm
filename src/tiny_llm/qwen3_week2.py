@@ -16,6 +16,8 @@ from .week2_kernels import (
     FastRoPE,  # noqa: F401 - learner checkpoint dependency
     scaled_dot_product_attention,  # noqa: F401 - learner checkpoint dependency
     swiglu,  # noqa: F401 - learner checkpoint dependency
+    DENSE_PREFILL_MIN_QUERY,
+    dense_prefill_attention_mma
 )
 
 
@@ -134,6 +136,11 @@ class Qwen3MultiHeadAttention:
         self.use_fast_rms_norm = use_fast_rms_norm
         self.use_fast_rope = use_fast_rope
         self.use_tiled_prefill_attention = use_tiled_prefill_attention
+        self.attention_dispatch_counts = {
+            "tiled_prefill": 0,
+            "tiled_prefill_fallback": 0,
+            "readable": 0,
+        }
         self.scale = head_dim**-0.5
         Norm = FastRMSNorm if use_fast_rms_norm else RMSNorm
         Rope = FastRoPE if use_fast_rope else RoPE
@@ -175,6 +182,26 @@ class Qwen3MultiHeadAttention:
         v = mx.swapaxes(v, 2, 1)
 
         k, v, _, _ = cache.update_and_fetch(k, v)
+        can_tiled_prefill = (
+            L >= DENSE_PREFILL_MIN_QUERY
+            and self.head_dim == 128
+            and q.dtype == k.dtype == v.dtype == mx.bfloat16
+        )
+
+        if self.use_tiled_prefill_attention and can_tiled_prefill:
+            self.attention_dispatch_counts["tiled_prefill"] += 1
+            x = dense_prefill_attention_mma(q, k, v, scale=self.scale, mask=mask).astype(dtype)
+        else:
+            if self.use_tiled_prefill_attention:
+                self.attention_dispatch_counts["tiled_prefill_fallback"] += 1
+            self.attention_dispatch_counts["readable"] += 1
+            x = scaled_dot_product_attention_grouped(
+                q.astype(mx.float32),
+                k.astype(mx.float32),
+                v.astype(mx.float32),
+                scale = self.scale,
+                mask = mask
+            ).astype(dtype)
 
         q = q.astype(mx.float32)
         k = k.astype(mx.float32)
@@ -296,6 +323,8 @@ class Qwen3ModelWeek2:
         use_register_cached_rms_norm: bool | None = None,
         use_tiled_prefill_attention: bool | None = None,
     ):
+        # 'capacity-cache' is now an alias for the one evolving cache checkpoint.
+        checkpoint = canonical_week2_checkpoint(checkpoint)
         if checkpoint not in WEEK2_CHECKPOINT_FEATURES:
             raise ValueError(
                 f"unknown Week 2 checkpoint {checkpoint!r}; expected one of {WEEK2_CHECKPOINTS}"
@@ -383,8 +412,7 @@ class Qwen3ModelWeek2:
 
     def create_kv_cache(self, capacity: int | None = None) -> list[TinyKvCache]:
         """One cache per layer, owned by a single request."""
-        if not self.use_bounded_kv_capacity:
-            capacity = None  # kv-cache checkpoint: plain concatenating cache
+        # capacity is an optional hard bound; storage still grows in chunks.
         return [TinyKvFullCache(capacity=capacity) for _ in range(self.num_hidden_layers)]
 
     def __call__(

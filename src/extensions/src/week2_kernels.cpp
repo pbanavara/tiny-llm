@@ -171,17 +171,82 @@ void Week2SwiGLU::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array
 }
 #endif
 
-mx::array _dense_attention_prefill_mma(const mx::array &, const mx::array &, const mx::array &, const mx::array &,
-                                       float, bool, bool, int, int, mx::StreamOrDevice) {
-    checkpoint_todo("_dense_attention_prefill_mma", "Week 2, Day 6");
+mx::array _dense_attention_prefill_mma(const mx::array &q, const mx::array &k, const mx::array &v, 
+                                        const mx::array &mask,
+                                       float scale, bool is_causal, bool has_mask, 
+                                       int num_heads, int num_kv_heads, mx::StreamOrDevice s) {
+    // The Python adapter flattens to q: [B*Hq, L, D], k/v: [B*Hkv, S, D], mask: [B*Hq, L, S].
+    for (const auto *a : {&q, &k, &v}) {
+        if (a->dtype() != mx::bfloat16) throw std::invalid_argument("dense prefill: q, k, v must be bfloat16");
+        if (a->ndim() != 3 || a->shape(2) != 128) throw std::invalid_argument("dense prefill: expects [BH, L, 128]");
+    }
+    if (k.shape() != v.shape()) throw std::invalid_argument("dense prefill: k and v shapes must match");
+    if (num_heads <= 0 || num_kv_heads <= 0 || num_heads % num_kv_heads != 0) {
+        throw std::invalid_argument("dense prefill: num_heads must be a multiple of num_kv_heads");
+    }
+    if (q.shape(0) % num_heads != 0 || k.shape(0) % num_kv_heads != 0 ||
+        q.shape(0) / num_heads != k.shape(0) / num_kv_heads) {
+        throw std::invalid_argument("dense prefill: q and k/v batch sizes must match");
+    }
+    if (q.shape(1) < 9) throw std::invalid_argument("dense prefill: requires L >= 9");
+    if (has_mask) {
+        if (is_causal) throw std::invalid_argument("dense prefill: pass either causal or a mask array, not both");
+        if (mask.dtype() != mx::float32 || mask.ndim() != 3 || mask.shape(0) != q.shape(0) ||
+            mask.shape(1) != q.shape(1) || mask.shape(2) != k.shape(1)) {
+            throw std::invalid_argument("dense prefill: mask must be float32 [B*Hq, L, S]");
+        }
+    }
+    return mx::array(q.shape(), mx::bfloat16,
+                     std::make_shared<Week2DensePrefillMMA>(mx::to_stream(s), scale, is_causal, has_mask, num_heads,
+                                                            num_kv_heads),
+                     {q, k, v, mask});
 }
 
 void Week2DensePrefillMMA::eval_cpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("Week2DensePrefillMMA::eval_cpu", "Week 2, Day 6");
+    throw std::runtime_error("Week2 Dense Prefill MMA is GPU only");
 }
 
-void Week2DensePrefillMMA::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("Week2DensePrefillMMA::eval_gpu", "Week 2, Day 6");
+#ifdef _METAL_
+void Week2DensePrefillMMA::eval_gpu(const std::vector<mx::array> &inputs, std::vector<mx::array> &outputs) {
+    const auto &q = inputs[0];
+    const auto &k = inputs[1];
+    const auto &v = inputs[2];
+    const auto &mask = inputs[3];
+    auto &out = outputs[0];
+    for (const auto *a : {&q, &k, &v, &mask}) {
+        if (!a->flags().row_contiguous) throw std::runtime_error("dense prefill: inputs must be contiguous");
+    }
+    out.set_data(mx::allocator::malloc(out.nbytes()));
+
+    const int BH = q.shape(0);
+    const int L = q.shape(1);
+    const int S = k.shape(1);
+    if (out.size() == 0) return;
+
+    auto &st = stream();
+    auto &d = mx::metal::device(st.device);
+    auto kernel = d.get_kernel("week2_dense_prefill_mma_bf16_d128", d.get_library("tiny_llm_ext"));
+    auto &enc = mx::metal::get_command_encoder(st);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(q, 0);
+    enc.set_input_array(k, 1);
+    enc.set_input_array(v, 2);
+    enc.set_input_array(mask, 3);
+    enc.set_output_array(out, 4);
+    enc.set_bytes(L, 5);
+    enc.set_bytes(S, 6);
+    enc.set_bytes(scale_, 7);
+    enc.set_bytes(is_causal_, 8);
+    enc.set_bytes(has_mask_, 9);
+    enc.set_bytes(num_heads_, 10);
+    enc.set_bytes(num_kv_heads_, 11);
+    // One threadgroup per 32 query rows of one (batch, query head); 4 SIMD groups.
+    enc.dispatch_threadgroups(MTL::Size((L + 31) / 32, BH, 1), MTL::Size(128, 1, 1));
 }
+#else
+void Week2DensePrefillMMA::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
+    throw std::runtime_error("Week2DensePrefillMMA has no GPU implementation in this build.");
+}
+#endif
 
 }  // namespace tiny_llm_ext

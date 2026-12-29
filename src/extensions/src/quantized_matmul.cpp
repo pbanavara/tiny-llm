@@ -71,7 +71,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<mx::array> &inputs,
     auto &st = stream();
     auto &d = mx::metal::device(st.device);
     const bool use_matvec = use_simdgroup_ && M <= 8;
+    const bool use_tiled = use_simdgroup_ && M > 8;
     const char* name = use_matvec ? "quantized_matvec_x4_fast_w4a16_g128" 
+                        : use_tiled ? "quantized_matmul_simdgroup_w4a16_g128"
                                     : "quantized_matmul_vanilla_w4a16_g128";
     auto kernel = d.get_kernel(name, d.get_library("tiny_llm_ext"));
     auto &enc = mx::metal::get_command_encoder(st);
@@ -86,6 +88,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<mx::array> &inputs,
     enc.set_bytes(K, 7);
     if (use_matvec) {
         enc.dispatch_threadgroups(MTL::Size((K + 7) / 8, M, 1), MTL::Size(64, 1, 1));
+    } else if (use_tiled) {
+        enc.dispatch_threadgroups(MTL::Size((K + 31) / 32, (M + 31) / 32, 1), MTL::Size(128, 1, 1));
     } else {
         enc.dispatch_threads(MTL::Size(K , M, 1), MTL::Size(32, 8, 1));
     }

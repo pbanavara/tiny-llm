@@ -97,18 +97,41 @@ class TinyKvFullCache(TinyKvCache):
         self.physical_growth_copy_bytes = 0
         self.slice_write_bytes = 0
         self.growth_copy_bytes = 0
-        self.allocated_capacity = 0
-        self.logical_key_value = None
 
     @property
     def uses_capacity(self) -> bool:
         return self.capacity is not None
 
+    @property
+    def allocated_capacity(self) -> int:
+        """Number of allocated slots; distinct from the optional hard bound."""
+        # Derived from the storage itself, so it can never drift out of sync.
+        return 0 if self.key_values is None else self.key_values[0].shape[2]
+
     def _logical_key_values(self) -> tuple[mx.array, mx.array]:
         """Return only initialized tokens, never the unused physical tail."""
         k, v = self.key_values
-        return k[:, :, :self.offset, :], v[:, :, :self.offset, :]
+        return k[:, :, : self.offset, :], v[:, :, : self.offset, :]
 
+    def _grow(self, key: mx.array, value: mx.array, end: int):
+        """Allocate storage for at least `end` tokens, rounded up to whole chunks."""
+        new_capacity = -(-end // self.growth_step) * self.growth_step  # ceil to a chunk
+        if self.capacity is not None:
+            new_capacity = min(new_capacity, self.capacity)  # never grow past the bound
+        B, H, _, D = key.shape
+        new_k = mx.zeros((B, H, new_capacity, D), dtype=key.dtype)
+        new_v = mx.zeros((B, H, new_capacity, value.shape[3]), dtype=value.dtype)
+        if self.offset > 0:
+            # Copy only the logical prefix; rewound or abandoned slots are dropped.
+            old_k, old_v = self._logical_key_values()
+            start = mx.array([0])
+            new_k = mx.slice_update(new_k, old_k, start, axes=(2,))
+            new_v = mx.slice_update(new_v, old_v, start, axes=(2,))
+            copied = old_k.nbytes + old_v.nbytes
+            self.logical_copy_bytes += copied
+            self.physical_growth_copy_bytes += copied
+            self.growth_copy_bytes += copied
+        self.key_values = (new_k, new_v)
 
     def update_and_fetch(
         self,
@@ -117,35 +140,13 @@ class TinyKvFullCache(TinyKvCache):
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
     ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
-        L_new = key.shape[2]
-        end = self.offset + L_new
+        end = self.offset + key.shape[2]
+        # Check the hard bound before touching anything, so a rejected append
+        # leaves the cache exactly as it was.
+        if self.capacity is not None and end > self.capacity:
+            raise ValueError(f"capacity {self.capacity} exceeded")
         if end > self.allocated_capacity:
-            if self.capacity is None:
-                if self.key_values is None:
-                    self.key_values = (key, value)
-                else:
-                    cached_key, cached_value = self.key_values
-                    # concat copies the whole old prefix into a new buffer
-                    copied = cached_key.nbytes + cached_value.nbytes
-                    self.logical_copy_bytes += copied
-                    self.growth_copy_bytes += copied
-                    self.key_values = (
-                        mx.concat([cached_key, key], axis=2),
-                        mx.concat([cached_value, value], axis=2),
-                    )
-                self.offset = end
-                return self.key_values[0], self.key_values[1], self.offset, mask
-
-            if end > self.capacity: # Does not fit in current storage
-                raise ValueError(f"capacity {self.capacity} exceeded")
-            else: # First append
-                B, H, _, D = key.shape
-                self.key_values = (
-                    mx.zeros((B, H, self.capacity, D), dtype=key.dtype),
-                    mx.zeros((B, H, self.capacity, value.shape[3]), dtype=value.dtype),
-                )
-                self.allocated_capacity = self.capacity
-        # slice and copy from existing key and value vector to self.key_values
+            self._grow(key, value, end)  # once per chunk, not once per token
         k_store, v_store = self.key_values
         start = mx.array([self.offset])
         k_store = mx.slice_update(k_store, key, start, axes=(2,))
@@ -159,12 +160,10 @@ class TinyKvFullCache(TinyKvCache):
         pass
 
     def reset(self):
-        """Reset logical length while retaining bounded physical storage."""
+        """Reset logical length while retaining the allocated chunks."""
         self.offset = 0
-        if self.capacity is None:
-            self.key_values = None
 
     def rewind(self, n: int):
-        if n < 0 or n > self.offset:
-            raise ValueError(f"cannot rewind {n} tokens from offset {self.offset}")
+        if not isinstance(n, int) or isinstance(n, bool) or n < 0 or n > self.offset:
+            raise ValueError(f"cannot rewind {n!r} tokens from offset {self.offset}")
         self.offset -= n

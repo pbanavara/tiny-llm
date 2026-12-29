@@ -1,6 +1,7 @@
 #include <metal_stdlib>
 
 #include "mlx/backend/metal/kernels/utils.h"
+#include "cooperative_matrix.h"
 using namespace metal;
 
 // Starter interface map. Implement the named kernels at these checkpoints;
@@ -116,4 +117,64 @@ using namespace metal;
     const float total = simd_sum(acc[c]);  // all 32 lanes must reach this
     if (lane == 0 && k0 + c < K) out[row * K + k0 + c] = bfloat16_t(total);
   }
+}
+
+
+[[kernel]] void quantized_matmul_simdgroup_w4a16_g128(
+    device const bfloat16_t* scales [[buffer(0)]],
+    device const bfloat16_t* biases [[buffer(1)]],
+    device const bfloat16_t* a      [[buffer(2)]],
+    device const uint32_t*   b      [[buffer(3)]],
+    device bfloat16_t*       out    [[buffer(4)]],
+    constant int& M [[buffer(5)]],
+    constant int& N [[buffer(6)]],
+    constant int& K [[buffer(7)]],
+    uint2 tgid     [[threadgroup_position_in_grid]],
+    uint  tid      [[thread_index_in_threadgroup]],
+    uint  simd_gid [[simdgroup_index_in_threadgroup]],
+    uint  lane     [[thread_index_in_simdgroup]]) {
+  constexpr int BM = 32, BN = 32, BK = 32, THREADS = 128;
+  constexpr int S = BK + 8;            // +8 bf16 (16 B) padding so tile rows start in different banks
+  threadgroup bfloat16_t a_tile[BM * S];
+  threadgroup bfloat16_t w_tile[BN * S];
+
+  const int row0 = tgid.y * BM;        // activation rows of this output tile
+  const int col0 = tgid.x * BN;        // weight rows (= output columns) of this tile
+  const int valid_rows = min(BM, M - row0);
+  const int valid_cols = min(BN, K - col0);
+  const int words_per_row = N / 8;
+  const int groups_per_row = N / 128;
+
+  tiny_llm::CooperativeBlockMMA<bfloat16_t, bfloat16_t, S> mma(simd_gid, lane);
+
+  for (int n0 = 0; n0 < N; n0 += BK) {
+    // 1. Activation tile [32 rows, 32 reduction]: 16-byte copies when full, zero-filled at the M edge.
+    if (valid_rows == BM) {
+      tiny_llm::CooperativeTileLoader<bfloat16_t, BM, BK, S, THREADS, false, true>::load(
+          a + row0 * N + n0, N, a_tile, tid);
+    } else {
+      tiny_llm::CooperativeTileLoader<bfloat16_t, BM, BK, S, THREADS>::load(
+          a + row0 * N + n0, N, a_tile, tid, valid_rows, BK);
+    }
+    // 2. Weight tile [32 outputs, 32 reduction] = 32 rows x 4 packed words: one word per thread.
+    //    A 32-wide slice never crosses a 128-wide group, so one scale/bias per row.
+    {
+      const int r = tid / 4, w = tid % 4, k = col0 + r;
+      if (k < K) {
+        const uint32_t packed = b[k * words_per_row + n0 / 8 + w];
+        const float s    = scales[k * groups_per_row + n0 / 128];
+        const float bias = biases[k * groups_per_row + n0 / 128];
+        for (int j = 0; j < 8; ++j)
+          w_tile[r * S + w * 8 + j] = bfloat16_t(float((packed >> (4 * j)) & 0xF) * s + bias);
+      } else {
+        for (int j = 0; j < 8; ++j) w_tile[r * S + w * 8 + j] = bfloat16_t(0.0f);   // K edge
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);   // tiles complete before anyone reads them
+    // 3. Each SIMD group multiplies its 16x16 quadrant.
+    mma.multiply_accumulate(a_tile, w_tile);
+    threadgroup_barrier(mem_flags::mem_threadgroup);   // everyone done reading before the next overwrite
+  }
+  // 4. Cast once, store only valid outputs.
+  mma.store_result_safe(out + row0 * K + col0, K, short2(valid_cols, valid_rows));
 }

@@ -62,7 +62,8 @@ def scaled_dot_product_attention(
     scale: float,
     mask: mx.array | str | None = None,
 ) -> mx.array:
-    pass
+    from .attention import scaled_dot_product_attention_grouped
+    return scaled_dot_product_attention_grouped(query, key, value, scale=scale, mask=mask)
 
 
 def decode_attention_custom(

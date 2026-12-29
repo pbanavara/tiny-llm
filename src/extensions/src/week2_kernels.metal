@@ -1,5 +1,6 @@
 #include <metal_stdlib>
 #include <mlx/backend/metal/kernels/utils.h>
+#include "cooperative_matrix.h"
 
 
 using namespace metal;
@@ -147,4 +148,165 @@ inline float threadgroup_sum(float v, threadgroup float* partials, threadgroup f
     const float g = float(gate[i]);
     const float u = float(up[i]);
     out[i] = bfloat16_t(g / (1.0f + fast::exp(-g)) * u);
+}
+
+constant constexpr int ATT_D = 128;
+constant constexpr int ATT_BQ = 32;
+constant constexpr int ATT_BK = 16;
+constant constexpr int ATT_STRIDE = ATT_D + 2;   // two padding elements per row
+constant constexpr int ATT_THREADS = 128;
+
+METAL_FUNC void load_bf16_as_float(thread simdgroup_matrix<float, 8, 8> &m, threadgroup const bfloat16_t *src,
+                                   int stride, ushort lane) {
+    const ushort2 rc = tiny_llm::course_matrix_coordinate(lane);
+    m.thread_elements()[0] = float(src[rc.y * stride + rc.x]);
+    m.thread_elements()[1] = float(src[rc.y * stride + rc.x + 1]);
+}
+
+[[kernel, max_total_threads_per_threadgroup(128)]] void week2_dense_prefill_mma_bf16_d128(
+    device const bfloat16_t *q    [[buffer(0)]],
+    device const bfloat16_t *k    [[buffer(1)]],
+    device const bfloat16_t *v    [[buffer(2)]],
+    device const float      *mask [[buffer(3)]],
+    device bfloat16_t       *out  [[buffer(4)]],
+    constant int   &L            [[buffer(5)]],
+    constant int   &S            [[buffer(6)]],
+    constant float &scale        [[buffer(7)]],
+    constant bool  &is_causal    [[buffer(8)]],
+    constant bool  &has_mask     [[buffer(9)]],
+    constant int   &num_heads    [[buffer(10)]],
+    constant int   &num_kv_heads [[buffer(11)]],
+    uint2  tg      [[threadgroup_position_in_grid]],
+    uint   tid     [[thread_index_in_threadgroup]],
+    ushort sg      [[simdgroup_index_in_threadgroup]],
+    ushort lane    [[thread_index_in_simdgroup]]) {
+    using QLoader = tiny_llm::CooperativeTileLoader<bfloat16_t, ATT_BQ, ATT_D, ATT_STRIDE, ATT_THREADS>;
+    using KVLoader = tiny_llm::CooperativeTileLoader<bfloat16_t, ATT_BK, ATT_D, ATT_STRIDE, ATT_THREADS>;
+
+    threadgroup bfloat16_t q_tile[ATT_BQ * ATT_STRIDE];
+    threadgroup bfloat16_t kv_tile[ATT_BK * ATT_STRIDE];   // K, then reused for V
+
+    // Grouped-query mapping: query head h reads KV head h / (Hq / Hkv). No copies.
+    const int bh = int(tg.y);
+    const int b = bh / num_heads;
+    const int h = bh % num_heads;
+    const int kvh = b * num_kv_heads + h / (num_heads / num_kv_heads);
+    const int q0 = int(tg.x) * ATT_BQ;
+    const int valid_q = min(ATT_BQ, L - q0);
+
+    device const bfloat16_t *q_head = q + (size_t(bh) * L + q0) * ATT_D;
+    device const bfloat16_t *k_head = k + size_t(kvh) * S * ATT_D;
+    device const bfloat16_t *v_head = v + size_t(kvh) * S * ATT_D;
+
+    // Q stays resident for the whole walk; padding rows are zero.
+    QLoader::load(q_head, ATT_D, q_tile, tid, valid_q, ATT_D);
+
+    // This lane's fragment row and columns.
+    const ushort2 rc = tiny_llm::course_matrix_coordinate(lane);
+    const int row_in_tile = int(sg) * 8 + rc.y;
+    const int qi = q0 + row_in_tile;            // absolute query row
+    const bool row_valid = qi < L;
+    // Causal: query row i sees source positions <= S - L + i (aligned to the cache end).
+    const int causal_limit = S - L + qi;
+
+    // Scores are kept in the log2 domain so one exp2 does the softmax.
+    const float log2e = 1.4426950408889634f;
+    const float qk_scale = scale * log2e;
+
+    float m = -INFINITY;   // running max (log2 domain) of this lane's row
+    float l = 0.0f;        // running sum of exp2(score - m)
+    float2 o[ATT_D / 8];   // this lane's two elements of each of the 16 output fragments
+    for (int n = 0; n < ATT_D / 8; ++n) o[n] = float2(0.0f);
+
+    // Causal: no row of this tile sees past S - L + last_row, so stop there.
+    int k_end = S;
+    if (is_causal) k_end = clamp(S - L + q0 + valid_q, 0, S);
+
+    for (int k0 = 0; k0 < k_end; k0 += ATT_BK) {
+        const int valid_k = min(ATT_BK, S - k0);
+
+        // 1. K tile -> threadgroup memory.
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // previous V reads are done
+        KVLoader::load(k_head + size_t(k0) * ATT_D, ATT_D, kv_tile, tid, valid_k, ATT_D);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 2. Scores for this SIMD group's 8 rows x 16 keys: two 8x8 fragments.
+        simdgroup_matrix<float, 8, 8> s_frag[2] = {make_filled_simdgroup_matrix<float, 8, 8>(0.0f),
+                                                    make_filled_simdgroup_matrix<float, 8, 8>(0.0f)};
+        for (int d = 0; d < ATT_D; d += 8) {
+            simdgroup_matrix<bfloat16_t, 8, 8> a;
+            tiny_llm::course_load_matrix(a, q_tile + (int(sg) * 8) * ATT_STRIDE + d, ATT_STRIDE, lane);
+            for (int j = 0; j < 2; ++j) {
+                simdgroup_matrix<bfloat16_t, 8, 8> bt;   // K^T[d..d+8][keys 8j..8j+8]
+                tiny_llm::course_load_transposed_matrix(bt, kv_tile + (8 * j) * ATT_STRIDE + d, ATT_STRIDE, lane);
+                simdgroup_multiply_accumulate(s_frag[j], a, bt, s_frag[j]);
+            }
+        }
+
+        // Scale, mask, and find this tile's row max.
+        float s[2][2];
+        float tile_max = -INFINITY;
+        for (int j = 0; j < 2; ++j) {
+            for (int e = 0; e < 2; ++e) {
+                const int kj = k0 + 8 * j + rc.x + e;
+                float x = s_frag[j].thread_elements()[e] * qk_scale;
+                bool ok = kj < S;
+                if (is_causal) ok = ok && kj <= causal_limit;
+                if (ok && has_mask && row_valid) x += mask[(size_t(bh) * L + qi) * S + kj] * log2e;
+                x = ok ? x : -INFINITY;
+                s[j][e] = x;
+                tile_max = max(tile_max, x);
+            }
+        }
+        // The 4 lanes sharing a fragment row differ in lane bits 0 and 3.
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 1));
+        tile_max = max(tile_max, simd_shuffle_xor(tile_max, 8));
+
+        // 4. Online-softmax update. A row with no valid score yet stays at m = -inf,
+        //    contributes nothing, and does not produce exp2(-inf - -inf) = NaN.
+        const float m_new = max(m, tile_max);
+        const bool any = m_new != -INFINITY;
+        const float alpha = any ? exp2(m - m_new) : 1.0f;   // rescale both l and o
+        float row_sum = 0.0f;
+        simdgroup_matrix<float, 8, 8> p_frag[2];
+        for (int j = 0; j < 2; ++j) {
+            for (int e = 0; e < 2; ++e) {
+                const float p = any ? exp2(s[j][e] - m_new) : 0.0f;
+                p_frag[j].thread_elements()[e] = p;
+                row_sum += p;
+            }
+
+        }
+        row_sum += simd_shuffle_xor(row_sum, 1);
+        row_sum += simd_shuffle_xor(row_sum, 8);
+        l = alpha * l + row_sum;
+        m = m_new;
+
+        // 3. Reuse the same storage for the V tile.
+        threadgroup_barrier(mem_flags::mem_threadgroup);   // everyone is done with K
+        KVLoader::load(v_head + size_t(k0) * ATT_D, ATT_D, kv_tile, tid, valid_k, ATT_D);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // o = alpha * o + P[8x16] x V[16x128], one 8-wide output fragment at a time.
+        for (int n = 0; n < ATT_D / 8; ++n) {
+            simdgroup_matrix<float, 8, 8> acc;
+            acc.thread_elements()[0] = o[n][0] * alpha;
+            acc.thread_elements()[1] = o[n][1] * alpha;
+            for (int j = 0; j < 2; ++j) {
+                simdgroup_matrix<float, 8, 8> vb;   // V[keys 8j..8j+8][dims 8n..8n+8]
+                load_bf16_as_float(vb, kv_tile + (8 * j) * ATT_STRIDE + 8 * n, ATT_STRIDE, lane);
+                simdgroup_multiply_accumulate(acc, p_frag[j], vb, acc);
+            }
+            o[n] = float2(acc.thread_elements()[0], acc.thread_elements()[1]);
+        }
+    }
+
+    // Normalize once and write BF16. A fully masked row (l == 0) writes zeros.
+    if (!row_valid) return;
+    const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    device bfloat16_t *out_row = out + (size_t(bh) * L + qi) * ATT_D;
+    for (int n = 0; n < ATT_D / 8; ++n) {
+        out_row[8 * n + rc.x] = bfloat16_t(o[n][0] * inv_l);
+        out_row[8 * n + rc.x + 1] = bfloat16_t(o[n][1] * inv_l);
+    }
 }
