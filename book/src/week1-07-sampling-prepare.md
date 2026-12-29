@@ -60,7 +60,7 @@ The complete non-greedy order is:
 
 `None` or a non-positive value disables its corresponding filter.
 `top_k == vocab_size` and `top_p == 1` leave the vocabulary unfiltered. The
-existing implementation raises `ValueError` when `top_k` is larger than the
+sampler you write must raise `ValueError` when `top_k` is larger than the
 vocabulary; inputs outside these boundaries are not part of this lesson's
 contract.
 
@@ -88,19 +88,18 @@ These commands require the cached 0.6B model. If it is missing, download it and
 rerun them:
 
 ```bash
-hf download Qwen/Qwen3-0.6B-MLX-4bit
+pdm run hf download Qwen/Qwen3-0.6B-MLX-4bit
 ```
 
 Larger models remain optional and are not a Day 7 completion gate.
 
 ## Task 2: Prepare for Week 2
 
-Day 1's KV-cache implementation is in Python, but its supplied tests import
-the Week 2 native extension when they collect. Prepare and build that extension
-before the first Day 1 test. This toolchain requires full Xcode, its
-command-line tools, the Metal compiler, and CMake 3.27 or newer. A later
-packed-W4 lesson will use Metal for the work itself; that lesson is not part
-of the current Day 1 route.
+Week 2 Day 1's KV-cache work and its tests are Python and do not call the
+native extension. From Day 2's packed-W4 kernels onward, Week 2 writes native
+Metal code in that extension, so prepare the toolchain and build it now. This
+toolchain requires full Xcode, its command-line tools, the Metal compiler, and
+CMake 3.27 or newer.
 
 1. **Install Xcode:**
 
@@ -147,10 +146,9 @@ of the current Day 1 route.
     xcrun metal --version
     ```
 
-    With Xcode 26, the Metal toolchain may be a separate component. If the
-    command reports that it is missing, use the conditional component workflow
-    described in [Downloading and installing additional Xcode components](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components),
-    then verify the compiler again:
+    If `xcrun` reports that `metal` is missing, check that it points to full
+    Xcode using step 3. Then install the Metal component and check the compiler
+    again. See [Downloading and installing additional Xcode components](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components).
 
     ```bash
     xcodebuild -downloadComponent MetalToolchain
@@ -186,7 +184,7 @@ operations in your model implementation.
 
 That completes Week 1: you now have a single-request Python inference loop that
 loads Qwen3, computes logits, samples tokens, and streams a response. Week 2
-first adds KV caching in Python with the extension built for test collection.
-The custom Metal kernel path follows in a later release.
+first adds KV caching in Python, then moves the expensive steps into the
+native kernels this extension will hold.
 
 {{#include copyright.md}}

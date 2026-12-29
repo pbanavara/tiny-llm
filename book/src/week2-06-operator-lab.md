@@ -4,9 +4,10 @@
 > explanation and its original links. The current Week 2 learner route
 > ships [Day 1: Cache and Measure](./week2-01-kv-cache.md),
 > [Day 2: Keep W4 Packed](./week2-02-quantize-model.md),
-> [Day 3: SIMD Matrix Prefill](./week2-03-simd-matrix-prefill.md),
-> [Day 4: Fused Model Primitives](./week2-04-fused-model-kernels.md), then
-> [Day 5: Tiled Dense Prefill Attention](./week2-05-tiled-prefill-attention.md).
+> [Day 3: Decode Matvec](./week2-03-decode-matvec.md),
+> [Day 4: SIMD Prefill](./week2-04-simd-matrix-prefill.md),
+> [Day 5: Fused Kernels](./week2-05-fused-model-kernels.md), then
+> [Day 6: Tiled Attention](./week2-06-tiled-prefill-attention.md).
 > Later checkpoints, day numbers, tests, and commands below belong to an
 > earlier all-days course state; do not use them as gates for this checkout.
 
@@ -103,7 +104,7 @@ produce the same public attention behavior and preserve the fallback.
 
 If you completed the old Week 2 Day 5 attention exercise before the course was
 reordered, keep that work. The current SIMD checkpoint is
-[Day 3](./week2-03-simd-matrix-prefill.md); this historical optional lab and
+[Day 4](./week2-04-simd-matrix-prefill.md); this historical optional lab and
 its former Day 6 commands are separate from the current learner route.
 
 ## Task 3: Re-measure and Decide

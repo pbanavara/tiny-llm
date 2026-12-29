@@ -82,14 +82,17 @@ class BatchingKvCache(TinyKvCache):
 
 
 class TinyKvFullCache(TinyKvCache):
-    def __init__(self, capacity: int | None = None):
+    def __init__(self, capacity: int | None = None, growth_step: int = 256):
         if capacity is not None and (
             not isinstance(capacity, int) or isinstance(capacity, bool) or capacity < 0
         ):
             raise ValueError("capacity must be a non-negative integer or None")
+        if type(growth_step) is not int or growth_step <= 0:
+            raise ValueError("growth_step must be a positive integer")
         self.key_values = None
         self.offset = 0
         self.capacity = capacity
+        self.growth_step = growth_step
         self.logical_copy_bytes = 0
         self.physical_growth_copy_bytes = 0
         self.slice_write_bytes = 0

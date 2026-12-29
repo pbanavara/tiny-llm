@@ -11,7 +11,7 @@ optimization choice. Day 5 replaces the supported BF16 long-prefill hot case
 with a tiled implementation.
 
 > **Prerequisite:** Complete Week 3 Day 3's paged storage and
-> [Week 2 Day 5's online-softmax attention](./week2-05-tiled-prefill-attention.md).
+> [Week 2 Day 6's online-softmax attention](./week2-06-tiled-prefill-attention.md).
 > The new concept here is translating logical K/V
 > positions through a block table. Tiled FlashAttention comes only after this
 > direct path works.
@@ -227,11 +227,13 @@ silently fall back to dense attention.
 
 ### `src/tiny_llm/batch.py`
 
-The scheduler now needs to prepare runtime metadata instead of only dense K/V:
-
-- per-layer page tables for each active request
-- padded batch `block_table`
-- `context_lens`
+The scheduler does not build the metadata itself. A prefill call passes the
+request's own layer caches, and each `TinyKvPagedCache.update_and_fetch_paged`
+(from Day 3) returns that one request's metadata. A batched decode call passes
+the per-layer `BatchingKvCache`, whose `update_and_fetch_paged` returns the
+padded `block_table` and `context_lens` for every slot. The scheduler owns the
+request lifecycle around both: which slot each request occupies, and releasing
+every layer cache's pages when a request ends.
 
 This is where continuous batching and paged attention finally connect. On Day 1, batching worked by repacking tensors. Here, batching should work by reusing page tables and updating only the new slots.
 
@@ -272,25 +274,55 @@ These are the invariants worth checking in tests:
    course pool grows instead of reporting exhaustion, so that waste can force
    backing storage to grow and copy earlier, increasing memory pressure.
 
-## Task 1: Add Batch Metadata
+<a id="task-1-add-batch-metadata"></a>
+
+## Task 1: Check the Batch Metadata
 
 ```
 src/tiny_llm/paged_kv_cache.py
 src/tiny_llm/kv_cache.py
-src/tiny_llm/batch.py
 ```
 
-Modify `TinyKvPagedCache.block_table`, `context_lens`, `paged_metadata`, and
-`update_and_fetch_paged` in `src/tiny_llm/paged_kv_cache.py`. Then update
-`Request.try_prefill` and `_step` in `src/tiny_llm/batch.py` to carry those
-arrays for every active request.
+Day 4's attention reads the `block_table` and `context_lens` you already built
+on [Day 3](./week3-03-paged-attention-part1.md#batching-requests-with-pages):
+`TinyKvPagedCache.block_table`, `context_lens`, `paged_metadata` and
+`update_and_fetch_paged`, plus `BatchingKvCache.update_and_fetch_paged`. Task 1
+adds no new methods and no scheduler change. The metadata reaches attention
+through the model's cache call, which Task 3 wires up. Before writing the
+kernel, make sure those arrays hold exactly what it will read:
 
-Extend the batch cache and scheduler so they can prepare:
+- one row per decode slot, including idle ones;
+- an active row lists that request's page ids in logical order, padded with
+  `-1` up to the longest active request's page count;
+- an idle slot has `context_lens` 0 and a row of all `-1`;
+- each `context_lens` entry counts the request's written tokens, including the
+  chunk just appended.
 
-- `block_table`
-- `context_lens`
+Your Day 3 metadata check still applies. It builds two request caches, appends
+through `BatchingKvCache.update_and_fetch_paged`, and checks their
+`context_lens` and page-to-token mapping without calling `paged_attention`:
 
-for all active requests.
+```bash
+pdm run test --week 3 --day 3 -- -k task_3_model_request_caches_keep_independent_metadata
+```
+
+That is a prerequisite check on your Day 3 code. Both of its rows are active,
+so it does not cover the boundary Day 4's kernel depends on. This Day 4 check
+does: two active slots around an idle one, rows of different lengths, and the
+written length after a one-token append. It also checks the page tensors, page
+size and mask that `update_and_fetch_paged` returns. It does not call
+`paged_attention`, so run it before you write the kernel:
+
+```bash
+pdm run test --week 3 --day 4 -- -k task_1_batch_metadata
+```
+
+Day 4's other Task 1 test compares `paged_attention` with dense attention, so
+it turns green with Task 2:
+
+```bash
+pdm run test --week 3 --day 4 -- -k task_1
+```
 
 ## Task 2: Define `paged_attention`
 
@@ -374,6 +406,30 @@ require the quantized embedding, model dispatch, continuous batching, or the
 Day 5 kernel. Kernel names and implementation structure are not part of the
 test contract; only the public numerical, metadata, and dtype behavior is.
 
+`paged_attention` must also reject bad metadata with `ValueError` before it
+dispatches any kernel, because a kernel given a wrong page id reads another
+request's K/V or memory outside the pool. Check that:
+
+- `page_size` is positive;
+- every `context_lens` entry is nonnegative and fits in its row:
+  `ceil(context_len / page_size)` must not exceed the table width;
+- each of those live entries is a page id inside the page storage, and no live
+  page id appears twice anywhere in the table;
+- every entry after the live ones is exactly `-1`;
+- an active row (`context_len > 0`) holds at least as many tokens as the query
+  has rows, `L`.
+
+With the batch metadata from Task 1, run the remaining Task 2 checks, the
+metadata validation, and the Week 3 quantized embedding:
+
+```bash
+pdm run test --week 3 --day 4 -- -k task_2
+pdm run test --week 3 --day 4 -- -k rejects
+pdm run test --week 3 --day 4 -- -k custom_embedding
+```
+
+Rerun `-k task_1` from Task 1 now as well; it needs this operator.
+
 For the reference Qwen decode schedule, specialize BF16 `D = 128`: each lane owns
 four contiguous dimensions of Q, K, V, and the output. After all context
 positions are visited, transpose the 32 partial output vectors through one
@@ -389,18 +445,20 @@ long queries is valid when it preserves the public behavior. Day 5 may replace
 only the internal supported BF16 long-query region while preserving the same
 API, generic fallback, and page-table semantics.
 
-### Your solution's boundary
+### What Is Up to You
 
-The walkthrough keeps page translation and online softmax in a course-owned
-Metal operation so you can inspect them. The public checkpoint does not grade
-an internal helper, tile, symbol, or library choice: a behaviorally equivalent
-implementation or external low-level library is valid. To preserve the
-chapter's systems outcome, the completed operator still consumes page storage
-and its block table directly rather than rebuilding dense K/V in Python. MLX
-SDPA remains a useful correctness oracle and performance baseline.
+The walkthrough writes page translation and online softmax as one Metal
+operation so you can see both. The tests do not check internal helpers, tile
+sizes, symbol names or which library you use: any implementation that behaves
+the same passes, including one built on an external low-level library. What
+must stay true is that the operator reads page storage and its block table
+directly, rather than rebuilding dense K/V in Python. MLX's fused attention
+(`mx.fast.scaled_dot_product_attention`) is still useful, as a correctness
+check and a speed baseline.
 
-Both prefill and decode read page storage through this interface. Do not add a
-dense-only special case: Day 5 optimizes this same paged contract.
+Both prefill and decode read page storage through this interface. Don't add a
+special case that goes back to dense K/V: Day 5 speeds up this same paged
+interface.
 
 ## Task 3: Dispatch from the Model
 
@@ -427,8 +485,16 @@ optional split -> scalar prefill and vector decode
 ```
 
 Day 5 replaces the long-query schedule with paged FlashAttention without
-changing this model-facing policy. `--disable-paged-attention` is a Day 4
-dense-gather teaching ablation, not the completed serving path.
+changing what the model sees. `--disable-paged-attention` switches back to
+Day 3's gather into dense tensors, so you can compare the two; it is not the
+finished server.
+
+This test decodes incrementally through the Week 3 model and compares each
+step with the Week 2 dense model:
+
+```bash
+pdm run test --week 3 --day 4 -- -k task_3
+```
 
 ## Task 4: Connect It to Continuous Batching
 
@@ -446,6 +512,14 @@ Update request admission, slot reuse, and request removal so that:
 - in this teaching implementation, that means freeing pages from every layer cache,
 - new requests allocate from the corresponding layer pool,
 - active decode steps reuse page metadata instead of rebuilding dense K/V.
+
+Day 4's tests do not exercise this scheduler wiring. To see it end to end,
+run the real model through your paged scheduler and watch requests enter,
+decode, finish, and free their slots:
+
+```bash
+pdm run batch-main --solution tiny_llm --loader week3
+```
 
 After this chapter, the serving stack has the right structure for a real high-throughput runtime: paging is no longer just a storage trick, but part of the execution model itself.
 
@@ -480,21 +554,21 @@ pdm run bench-week3-attention --solution tiny_llm --offline --contexts 128 1024 
   --json-output "$week3_result_dir/attention-tiny-llm.json"
 ```
 
-This command measures your `tiny_llm` operators into a new JSON file outside
-the tracked historical corpus. For a current reference control, use the same
-flags with `--solution ref` and a different filename in the new directory.
-The table below instead records historical task #367 results from source
-`18aec8503929d80c986324578068ecac2463c2ac`: medians of four balanced
-fresh-process medians, with 60 synchronized calls after five warmups per
-process. A current run measures this checkout; it need not reproduce those
-values.
+This measures your `tiny_llm` operators and writes a new JSON file. To
+compare with the reference solution, rerun the same flags with
+`--solution ref` and a different file name.
+
+The table below comes from an earlier run, made before Week 2 was rebuilt.
+Each value is the median over four fresh processes, each timing 60
+synchronized calls after five warmups. Your run measures this checkout, so
+expect different numbers.
 
 | Context | Dense + gather | Direct paged | MLX fused |
 |---:|---:|---:|---:|
 | 128 | 201.26 us | 228.58 us | 188.79 us |
 | 1,024 | 468.39 us | 299.14 us | 250.04 us |
 
-In that predecessor trace, direct traversal was 13.6% slower than
+In that run, direct traversal was 13.6% slower than
 dense-plus-gather at 128 tokens, but 36.1% faster at 1,024 tokens. MLX was
 faster at both shapes. The recorded BF16 outputs matched the readable dense
 equation within 0.00439453125 at
@@ -553,14 +627,16 @@ end-to-end workload with requests entering and leaving the batch, then report:
 - paged-attention latency relative to the dense Week 2 path in your solution
   and MLX.
 
-Keep the dense path as a teaching ablation so you can measure when contiguous
-attention is faster. The completed serving route stays paged: it eliminates
-repacks, reuses pages across scheduler steps, and leaves more measured KV
-headroom in the fixed-batch trace. Proving that it admits more concurrent
-requests requires a memory-capped admission sweep. Day 5 optimizes its
-long-prefill schedule rather than routing around the page-table contract.
+Keep the dense path working, so you can measure when contiguous attention is
+faster. The finished server stays paged: it never repacks K/V, reuses pages
+across scheduler steps, and in the fixed-batch run leaves more K/V memory
+free. Showing that it fits more requests at once would take a separate run
+with memory capped. Day 5 speeds up long prefill while still reading pages,
+rather than going back to dense tensors.
 
-Use the paired serving runner rather than a preallocated static request:
+Use the paired serving runner with the optional Qwen3-4B weights from
+[Setup](./setup.md#download-the-model-parameters). The offline command requires
+those weights in your local cache.
 
 ```bash
 week3_result_root="$HOME/tiny-llm-week3-results"
@@ -575,27 +651,24 @@ pdm run bench-serving-progression --solution tiny_llm --offline --repeats 4 \
   --json-output "$week3_result_dir/serving-tiny-llm.json"
 ```
 
-This command compares your Week 2 dense batch reconstruction, Week 3 paged
-storage with the
-dense-gather compatibility path, and Week 3 direct paged attention. All three
-course rows use the same MLX quantized-projection seam; they differ in KV
-representation and attention path. The runner resets page capacity after
-warmup and reports prefill, output, and decode throughput alongside peak KV
-bytes, copy volume, page reuse, and tail fragmentation. It writes a new JSON
-file outside the tracked historical corpus. The numbers that follow are from
-task #367 on predecessor source `18aec8503929d80c986324578068ecac2463c2ac`;
-they do not describe today's five-day Week 2 baseline. The direct path's
-four-process medians are 672.68 prefill tok/s, 46.36 output tok/s, 105.01 decode
-tok/s, and 0.618 requests/s. Its synchronized decode calls take
-28.97/36.78/63.04 ms at median/p95/max; the completion gaps, which include
-intervening scheduler and prefill work, are 30.16/222.18/239.49 ms.
+This compares three versions of your server: Week 2's dense batching, Day
+3's paged storage (which still gathers pages back into dense tensors), and
+today's direct paged attention. All three use your Week 2 packed W4
+projections. They differ in how K/V is stored and read. The runner resets
+page capacity after warmup and reports prefill, output and decode throughput,
+peak K/V bytes, bytes copied, page reuse, and space left unused in partly
+filled last pages. It writes a new JSON file. To compare with the reference
+solution, rerun with `--solution ref` and a different file name.
 
-Those are historical cumulative system results, not an isolated Day 4 kernel
-speedup. The ledger at
-`benchmark_results/task367-final-main/task367-final-main-benchmark-ledger.md`
-records the fixed trace, balanced process order, and denominator boundary.
-For a current reference comparison, rerun with `--solution ref` and a new
-filename in your output directory; do not overwrite the predecessor JSON.
+In an earlier run, all three versions used MLX projections. The direct
+path's medians over four processes were 672.68 prefill tok/s, 46.36 output tok/s, 105.01
+decode tok/s, and 0.618 requests/s. Its decode calls took
+28.97/36.78/63.04 ms at median/p95/max; the gaps between decode steps, which
+include any scheduler and prefill work in between, were
+30.16/222.18/239.49 ms. Those are whole-system results for that version of
+the course, not the speedup of today's kernel alone. The
+[performance appendix](./appendix-performance.md) records how they were
+measured.
 
 ```bash
 pdm run test --week 3 --day 4

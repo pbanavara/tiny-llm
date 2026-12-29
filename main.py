@@ -36,7 +36,7 @@ parser.add_argument(
     "--week2-checkpoint",
     choices=(
         "kv-cache",
-        "capacity-cache",
+        "packed-weights",
         "quantized-matvec",
         "simd-matmul",
         "rmsnorm",
@@ -44,6 +44,7 @@ parser.add_argument(
         "swiglu",
         "tiled-prefill",
         "selected",
+        "capacity-cache",  # Legacy alias for kv-cache.
     ),
     help="run one cumulative Week 2 model checkpoint",
 )
@@ -116,6 +117,15 @@ else:
 
 if args.max_tokens == 0:
     raise SystemExit(0)
+
+if (
+    args.solution in ("tiny_llm_ref", "ref")
+    and args.loader == "week2"
+    and args.draft_model
+):
+    from tiny_llm_ref._speculative_cli import (
+        _speculative_generate_for_cli as speculative_generate,
+    )
 
 args.model = shortcut_name_to_full_name(args.model)
 mlx_model, tokenizer = load(args.model)

@@ -173,15 +173,15 @@ void Week2SwiGLU::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array
 
 mx::array _dense_attention_prefill_mma(const mx::array &, const mx::array &, const mx::array &, const mx::array &,
                                        float, bool, bool, int, int, mx::StreamOrDevice) {
-    checkpoint_todo("_dense_attention_prefill_mma", "Week 2, Day 5");
+    checkpoint_todo("_dense_attention_prefill_mma", "Week 2, Day 6");
 }
 
 void Week2DensePrefillMMA::eval_cpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("Week2DensePrefillMMA::eval_cpu", "Week 2, Day 5");
+    checkpoint_todo("Week2DensePrefillMMA::eval_cpu", "Week 2, Day 6");
 }
 
 void Week2DensePrefillMMA::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
-    checkpoint_todo("Week2DensePrefillMMA::eval_gpu", "Week 2, Day 5");
+    checkpoint_todo("Week2DensePrefillMMA::eval_gpu", "Week 2, Day 6");
 }
 
 }  // namespace tiny_llm_ext

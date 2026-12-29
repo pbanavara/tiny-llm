@@ -34,7 +34,11 @@ def simple_generate(
         return
 
     def _step(model, y):
-        logits = model(y[None])
+        inputs = y[None]
+        if type(model) is Qwen3ModelWeek1:
+            logits = model._generation_logits(inputs)
+        else:
+            logits = model(inputs)
         logits = logits[:, -1, :]
         logprobs = logits - mx.logsumexp(
             logits, keepdims=True
@@ -87,6 +91,8 @@ def simple_generate_with_kv_cache(
         return y, logprobs.squeeze(0)
 
     kv_cache = None
+    disposable_prefill = False
+    default_capacity = use_bounded_kv_capacity is None
     try:
         # prefill with the prompt
         tokens = mx.array(
@@ -104,6 +110,15 @@ def simple_generate_with_kv_cache(
             kv_cache = model.create_kv_cache()
         else:
             raise ValueError("bounded KV capacity requires a capacity-aware cache")
+        if (
+            max_tokens == 1
+            and default_capacity
+            and not use_bounded_kv_capacity
+            and type(model) is Qwen3ModelWeek2
+        ):
+            disposable_prefill = model._mark_disposable_prefill(
+                kv_cache, int(tokens.size)
+            )
         detokenizer = tokenizer.detokenizer
         detokenizer.reset()
         offset = 0
@@ -124,6 +139,9 @@ def simple_generate_with_kv_cache(
             offset += tokens.size
             tokens = token
     finally:
+        if disposable_prefill:
+            for layer_cache in kv_cache:
+                del layer_cache._disposable_prefill_length
         _release_kv_cache(kv_cache)
 
 
@@ -135,6 +153,29 @@ def speculative_generate(
     prompt: str,
     proposal_length: int = 4,
     max_tokens: int = 256,
+) -> str:
+    return _speculative_generate(
+        draft_model,
+        model,
+        draft_tokenizer,
+        tokenizer,
+        prompt,
+        proposal_length,
+        max_tokens,
+    )
+
+
+def _speculative_generate(
+    draft_model: Qwen3ModelWeek2,
+    model: Qwen3ModelWeek2,
+    draft_tokenizer: TokenizerWrapper,
+    tokenizer: TokenizerWrapper,
+    prompt: str,
+    proposal_length: int = 4,
+    max_tokens: int = 256,
+    *,
+    vocabularies_differ=None,
+    allow_disposable_prefill: bool = False,
 ) -> str:
     if (
         not isinstance(proposal_length, int)
@@ -172,7 +213,13 @@ def speculative_generate(
         raise ValueError(
             "draft and target tokenizers must expose comparable vocabularies"
         )
-    if target_get_vocab() != draft_get_vocab():
+    if vocabularies_differ is None:
+        different_vocabularies = target_get_vocab() != draft_get_vocab()
+    else:
+        different_vocabularies = vocabularies_differ(
+            tokenizer, draft_tokenizer, target_get_vocab, draft_get_vocab
+        )
+    if different_vocabularies:
         raise ValueError("draft and target tokenizers use different token ids")
 
     target_eos_ids = _eos_ids(tokenizer)
@@ -257,7 +304,18 @@ def speculative_generate(
             token_id = _token_id(token)
         return _finish()
 
+    disposable_prefill = False
     try:
+        # At a one-token cap the target prefill is the last model call.
+        if (
+            allow_disposable_prefill
+            and max_tokens == 1
+            and type(model) is Qwen3ModelWeek2
+            and not model.use_bounded_kv_capacity
+        ):
+            disposable_prefill = model._mark_disposable_prefill(
+                kv_cache, len(target_prompt_tokens)
+            )
         token_id, offset = _prefill(model, target_prompt_tokens, kv_cache)
         _assert_cache_offset(kv_cache, offset)
         if token_id in target_eos_ids:
@@ -389,4 +447,7 @@ def speculative_generate(
             _assert_cache_offset(draft_kv_cache, draft_offset)
     finally:
         _release_kv_cache(draft_kv_cache)
+        if disposable_prefill:
+            for layer_cache in kv_cache:
+                del layer_cache._disposable_prefill_length
         _release_kv_cache(kv_cache)

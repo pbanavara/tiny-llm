@@ -4,137 +4,205 @@
 
 # 🚧 Week 2: A Faster Single Request
 
-Week 1 leaves you with a readable Qwen3 model that regenerates from the full
-prefix. The **current Week 2 route contains Days 1–5**: reuse previous keys
-and values, bound their dense storage, keep projection weights packed, then
-reuse W4 and activation tiles during matrix-shaped prefill. Day 4 integrates
-RMSNorm, RoPE, and SwiGLU as three separate model checkpoints. Day 5 adds
-tiled dense prefill attention and runs the final selected model. Its nine
-cumulative checkpoints are `kv-cache`, `capacity-cache`, `quantized-matvec`,
-`simd-matmul`, `rmsnorm`, `rope`, `swiglu`, `tiled-prefill`, and `selected`.
+At the end of Week 1 you have a Qwen3 model that works, written in plain
+array operations you can read. It is also slow, for two reasons you can see
+in the code:
 
-Begin with [Day 1: Cache and Measure](./week2-01-kv-cache.md). Its first
-feedback loop builds the extension required for test collection, runs the
-focused KV test, and sends only the new token during decode. Its second loop
-bounds storage without exposing unused capacity to attention. After both
-checkpoints, compare the same request across Week 1, `kv-cache`, and
-`capacity-cache`; keep the serving-only comparison separate from the
-all-logit algorithm comparison.
+- every new token reruns the model over the whole prompt and everything
+  generated so far; and
+- every token reads every weight, expanded from the checkpoint's 4-bit codes
+  to 16-bit floats, so most of each step is spent waiting on memory.
 
-Continue with [Day 2: Keep W4 Packed](./week2-02-quantize-model.md). Start
-from a working `capacity-cache` model. Implement selected-row embedding
-dequantization, a checked quantized operator, a readable Metal control and
-decode matvec, then wire packed projections into the cached model. The Day 2
-checkpoint is complete when the model actually calls the packed-weight path.
+Week 2 fixes those problems one at a time, for a single request on an Apple
+GPU, and lets measurements choose the order of attack. Each day starts by
+profiling the model you finished the day before, changes the one part that
+profile points at, and ends with a named **checkpoint** you can run, test,
+time against the checkpoint before it, and profile again. By Day 6 the expensive parts run on Metal
+kernels you wrote, inside the same Python model structure you built in
+Week 1.
 
-Continue to [Day 3: SIMD Matrix Prefill](./week2-03-simd-matrix-prefill.md).
-Keep Day 2's `quantized-matvec` checkpoint as the pre-edit control. Build a
-cooperative matrix kernel for the larger activation shapes, verify partial
-output tiles against the readable control, then compare the two checkpoints
-under the same cached-model workload.
+<a id="day-1-route"></a>
+<a id="day-2-route"></a>
+<a id="day-3-route"></a>
+<a id="day-4-route"></a>
+<a id="day-5-route"></a>
+<a id="day-6-route"></a>
 
-Continue to [Day 4: Fused Model Primitives](./week2-04-fused-model-kernels.md).
-Keep `simd-matmul` as the pre-edit model control. Implement register-cached
-RMSNorm, RoPE over the model's head layout, and fused SwiGLU in order. Compare
-each operator with its readable equation, run its cumulative checkpoint, then
-measure all four model variants under one matched 0.6B workload.
+## The Route
 
-Finish with [Day 5: Tiled Dense Prefill Attention](./week2-05-tiled-prefill-attention.md).
-Keep `swiglu` as the pre-edit product control. Build the BF16/D128 tiled path,
-preserve causal and additive masks, GQA, and the short-query fallback, then
-run `tiled-prefill` and the completed `selected` model on the same cached
-0.6B request. The selected checkpoint names the final cumulative feature set;
-it adds no second attention kernel.
+| Day | Starting hypothesis | You build | Checkpoint | Compare with |
+|---|---|---|---|---|
+| [1: KV Cache](./week2-01-kv-cache.md) | Decode reruns the whole prefix | A K/V cache that grows in chunks, so decode sends only the new token. You also take your first benchmark and profile | `kv-cache` | Week 1 |
+| [2: Packed W4 Weights](./week2-02-quantize-model.md) | Decode projections are limited by reading 16-bit weights | A quantized-matmul operator with a simple Metal kernel, and a model that keeps its weights in 4 bits | `packed-weights` | `kv-cache` |
+| [3: Decode Matvec](./week2-03-decode-matvec.md) | One thread per output leaves the GPU idle on a single decode row | A SIMD-group matvec kernel for inputs with at most eight rows | `quantized-matvec` | `packed-weights` |
+| [4: SIMD Prefill](./week2-04-simd-matrix-prefill.md) | Prefill projections still run on the simple kernel | A cooperative W4 matrix kernel for prompts and other inputs with more than eight rows | `simd-matmul` | `quantized-matvec` |
+| [5: Fused Kernels](./week2-05-fused-model-kernels.md) | The small operators around the projections each make their own passes | Native RMSNorm, RoPE, and SwiGLU kernels, added one checkpoint at a time | `rmsnorm`, `rope`, `swiglu` | `simd-matmul` |
+| [6: Tiled Attention](./week2-06-tiled-prefill-attention.md) | Prefill attention builds a full score matrix | Tiled attention for prompts of nine or more tokens, keeping the readable path for decode | `tiled-prefill`, then `selected` | `swiglu` |
 
-## Day 1 route
+Each starting hypothesis is something to check in your own profile before
+you change anything, not a result the course promises. The days stay in this
+order because each one builds on the code of the one before. If your profile
+ranks things differently, write that down, do the day anyway, and compare
+afterwards.
 
-| Step | What you own | Feedback |
-|---|---|---|
-| Prepare | Build the Week 2 extension after [Week 1 Day 7](./week1-07-sampling-prepare.md) | `pdm run build-ext` |
-| Cache the prefix | Implement dense K/V reuse in the model and generation loop | `pdm run test --week 2 --day 1 -- -k 'not capacity'` |
-| Bound the cache | Allocate from the request limit, expose only the logical prefix, and preserve reset/rewind/overflow behavior | `pdm run test --week 2 --day 1` after the capacity work |
-| Measure | Keep the workload and prefill-logit mode matched | [Day 1 measurement loop](./week2-01-kv-cache.md#measure-the-first-cache-change) |
+The checkpoints are cumulative. Each one keeps everything the previous one
+turned on and adds one thing, so the difference between two neighbors is the
+effect of that one change. `selected` is the name of the finished Week 2
+model. In your solution it turns on the same features as `tiled-prefill` and
+adds no new kernel of its own. (The supplied reference solution adds some
+extra scheduling to `selected`; Day 6 describes it. None of it is your work.)
 
-## Day 2 route
+Pass a checkpoint to the model with `--week2-checkpoint`:
 
-| Step | What you own | Feedback |
-|---|---|---|
-| Prepare | Keep the Day 1 `capacity-cache` control; build learner and reference extensions for the native Day 2 checks | `pdm run build-ext` and `pdm run build-ext-ref` |
-| Keep W4 packed | Dequantize selected embedding rows, validate the wrapper, and implement the Metal matrix control and SIMD matvec | Focused [Day 2 tests](./week2-02-quantize-model.md) |
-| Integrate | Route the cached model's projections and output head through the packed operator | Complete Day 2 gate and a live `quantized-matvec` run |
-| Measure | Compare capacity, packed W4, and MLX with one model and one workload | [Day 2 measurement loop](./week2-02-quantize-model.md#verify-quantization-in-the-complete-model) |
+```bash
+pdm run main --solution tiny_llm --loader week2 \
+  --week2-checkpoint kv-cache --model qwen3-0.6b --max-tokens 16
+```
 
-## Day 3 route
+Keep the earlier checkpoints working as you go. Each day's measurements
+compare your new checkpoint with the previous one, so the older paths are
+your controls.
 
-| Step | What you own | Feedback |
-|---|---|---|
-| Prepare | Complete Day 2, build both native extensions, and save a `quantized-matvec` prefill control | [Day 3 baseline](./week2-03-simd-matrix-prefill.md#keep-the-pre-edit-control) |
-| Build the tile | Load BF16 activation and reconstructed W4 fragments cooperatively; accumulate in FP32 and guard partial outputs | Focused [partial-tile test](./week2-03-simd-matrix-prefill.md#task-1-load-and-multiply-a-w4-tile) |
-| Integrate | Keep the decode-shaped matvec, dispatch larger matrices to SIMD, and wire `simd-matmul` through the cached model | Complete Day 3 test and live model checkpoint |
-| Measure | Compare old and new prefill paths with the same cached 0.6B model and workload | [Day 3 product loop](./week2-03-simd-matrix-prefill.md#measure-the-matched-product) |
+## How Each Day Works
 
-## Day 4 route
+Every day from Day 2 on follows the same loop:
 
-<table>
-  <thead>
-    <tr><th scope="col">Step</th><th scope="col">What you own</th><th scope="col">Feedback</th></tr>
-  </thead>
-  <tbody>
-    <tr><th scope="row">Prepare</th><td>Complete Day 3 and save a <code>simd-matmul</code> 0.6B product control</td><td><a href="./week2-04-fused-model-kernels.md">Day 4 baseline</a></td></tr>
-    <tr><th scope="row">Normalize</th><td>Add register-cached RMSNorm with a wider-row fallback and integrate it into every Week 2 norm</td><td>Focused Task 1 check and live <code>rmsnorm</code> checkpoint</td></tr>
-    <tr><th scope="row">Rotate</th><td>Reuse each RoPE angle across head pairs and accept per-batch offsets</td><td>Focused Task 2 check and live <code>rope</code> checkpoint</td></tr>
-    <tr><th scope="row">Activate</th><td>Fuse SiLU and the gate/up product, then verify the cumulative model</td><td>Focused Task 3 check and complete Day 4 gate at <code>swiglu</code></td></tr>
-    <tr><th scope="row">Measure</th><td>Compare the Day 3 control and three Day 4 checkpoints at one cached 0.6B workload</td><td><a href="./week2-04-fused-model-kernels.md#measure-the-cumulative-product">Day 4 product loop</a></td></tr>
-  </tbody>
-</table>
+1. **Save a control.** Run the previous checkpoint on a fixed request and
+   keep the result.
+2. **Profile it.** Replay the same checkpoint and phase, and check whether
+   the day's starting hypothesis holds on your machine.
+3. **Check the operator alone.** Write the new piece, then test it against a
+   readable version (a Python `mlx.core` equation or a simple kernel) on small
+   inputs, using the focused test command in the chapter.
+4. **Put it in the model.** Wire it into the cached model, run the day's full
+   test gate, and generate text with the new checkpoint.
+5. **Measure and profile again.** Time the new checkpoint against the control
+   with the same model, prompt length, output length, and logit mode, and
+   keep the result even if it is worse. Then replay the new checkpoint: its
+   largest group is the next thing to look at.
 
-## Day 5 route
+A change can pass every test and still make the request slower, or move the
+cost somewhere you did not expect. Keep that result next to the control and
+write one sentence about what happened. A regression you understand is
+useful; one you deleted is not.
 
-<table>
-  <thead>
-    <tr><th scope="col">Step</th><th scope="col">What you own</th><th scope="col">Feedback</th></tr>
-  </thead>
-  <tbody>
-    <tr><th scope="row">Prepare</th><td>Keep the Day 4 <code>swiglu</code> model and save its matched 0.6B product control</td><td><a href="./week2-05-tiled-prefill-attention.md">Day 5 baseline</a></td></tr>
-    <tr><th scope="row">Tile</th><td>Implement BF16/D128 grouped attention with BQ32/BK16 tiles and online softmax</td><td>Focused causal GQA and partial-tail check</td></tr>
-    <tr><th scope="row">Preserve</th><td>Apply causal/additive masks, return zero for fully masked rows, and keep readable short-query attention</td><td>Mask and fallback checks</td></tr>
-    <tr><th scope="row">Integrate</th><td>Run the cumulative <code>tiled-prefill</code> model, then the named final <code>selected</code> model</td><td>Complete Day 5 gate and live model commands</td></tr>
-    <tr><th scope="row">Measure</th><td>Compare Day 4 control, tiled prefill, selected, and MLX on one cached 0.6B request</td><td><a href="./week2-05-tiled-prefill-attention.md#measure-the-matched-product">Day 5 product loop</a></td></tr>
-  </tbody>
-</table>
+Before you start each day, write three sentences next to your saved results:
 
-The Day 1 starter supplies model loading, test entrypoints, and benchmark and
-attribution helpers; you own the cache state and serving loop. Day 2 adds the
-packed-weight container and native operator boundaries, but you implement the
-embedding, kernels, and model wiring. Day 3 adds the SIMD matrix path behind
-that packed operator. The reference solution and full MLX
-model are separate controls; they do not fill your learner TODOs. Day 4 adds
-three native primitives to the same cached, packed model. Day 5 adds the
-tiled attention operator and model selector. A cache
-counter shows which bytes moved, while a synchronized complete-request
-comparison shows whether a mechanism helped the chosen workload.
+1. what dominates, for this checkpoint and this request shape;
+2. the one change you will make, and the same-workload result that would
+   support it; and
+3. the result that would make you reject or revert it.
 
-## Historical lessons and Week 3
+For example, after `kv-cache`: "At `kv-cache:decode:128`, the
+projections group dominates the replay and decode dominates the request. I
+will keep projection weights packed as W4 and rerun the same request. I will
+reject the change if decode time does not fall or the model's output
+changes." The replay tool can record this for you with `--decision-output`
+and the `--baseline-checkpoint`, `--candidate-checkpoint`,
+`--dominant-category`, `--hypothesis`, `--observed-effect`, `--decision` and
+`--next-experiment` fields.
 
-The five active days end at `selected`. [Week 3](./week3-overview.md) reuses
-the model and dense-cache interfaces while adding paging, batching, and
-serving policy; its learner work remains separate from the single-request
-Week 2 route.
+[Day 1](./week2-01-kv-cache.md) shows how to run and read the benchmark and
+the replay. It ends with an optional capture of GPU work, for when you want
+to see inside one step; no day requires it.
 
-Earlier seven-day lessons whose URLs are not reused for active Days 1–5 remain
-at their old addresses as
-[historical Week 2 material](./week2-02-benchmark-profile.md). The former Day 4
-address now serves the [active fused-primitives lesson](./week2-04-fused-model-kernels.md).
-The historical pages preserve
-benchmark method, W4 derivation, Apple M1–M4 bandwidth and roofline
-calculations, fusion/SIMD mechanisms, optional capture, and the old
-bounded-decode and Split-K experiments. Their
-[operator-attribution diagram](./week2-kernel-profile.svg) and
-[decision diagram](./week2-performance-summary.svg) are also historical
-evidence, not diagrams of the current checkout. Those pages describe a different
-checkpoint order and may show commands unavailable in this partial branch.
-Use Days 1–5 above for the current learner workflow. The
-[performance evidence ledger](./appendix-performance.md) is likewise
-historical context, not a performance claim for this checkout.
+The profiler and the benchmark answer different questions. The benchmark
+times whole requests through your model. The profiler replays one prefill or
+decode step's work through the course's public operators and your cache, one
+group at a time (projections, attention, normalization and activation, and
+the cache update), and reports each group's share of that replay. It builds
+the work from the model weights and your public functions, so it needs no
+additional model layout, TODO, or counter interface. It does use what Day 1
+already asks of your cache: its offset, capacity, update behavior, and four
+byte counters. It also cannot tell you whether your model actually calls
+those operators; reading your wiring does that, while your tests check
+behavior and the benchmark times whole requests. [Day 1](./week2-01-kv-cache.md)
+explains the replay's settings.
+
+The chapters use Qwen3-0.6B for every required comparison, so the work fits
+on any Mac in the [model table](./preface.md#choose-a-model-for-your-mac).
+Larger models are optional; if you try one, rerun every row you compare with
+the same model.
+
+Three kinds of results come up, and they answer different questions:
+
+- **Your solution** (`--solution tiny_llm`) is the code you wrote.
+- **The reference solution** (`--solution tiny_llm_ref`) is the course's
+  completed implementation. Use it to see what a finished checkpoint should
+  do. It does not fill in your unfinished functions.
+- **MLX** (`--solution mlx`) runs a separate, complete MLX model. It is a
+  yardstick for speed, not a part of your model.
+
+## What the Starter Gives You
+
+The Day 1 starter supplies model loading, the test entry points, and the
+benchmark and profiling tools; you write the cache and the serving loop.
+Day 2 adds the packed-weight container and the native operator declarations,
+and you write the embedding, the simple kernel, and the model wiring. Days 3
+to 6 each add to the kernels and the model wiring in the same way. Each
+unfinished C++ entry point raises an error that names the function and the
+day it belongs to, so a missing piece fails loudly instead of returning
+wrong numbers.
+
+Build both native extensions before the first Week 2 test, and rebuild after
+each native change:
+
+```bash
+pdm run build-ext
+pdm run build-ext-ref
+```
+
+## Where Week 2 Ends Up
+
+How close does the finished Week 2 model get to MLX? The supplied reference
+solution, with all of Week 2's kernels in place plus some extra scheduling, was timed
+against stock MLX on Qwen3-4B for eight prompt and output lengths, from
+128 / 128 to 32,640 / 128 tokens. Measured as total throughput for a whole
+request, it reached between 95.1% and 101.3% of MLX's speed. It was faster
+than MLX only in the longest-output case (8,192 / 8,192).
+
+That summary hides real costs:
+
+- it took longer than MLX to produce the first token in every case;
+- decode was faster in two cases and slower in the rest;
+- its peak allocated memory was higher in seven of the eight cases, by up to
+  about 0.9 GB; and
+- at 128 / 128 and 8,192 / 128, several individual paired runs fell below 95%
+  even though the medians did not.
+
+These numbers come from separate measurement runs on one Apple-silicon Mac,
+made on a development revision before the reference was merged, not from a
+fresh run of this checkout. The full table, the method, and the remaining
+limits, including numerical differences from MLX and answer-quality checks,
+are in [PR #328](https://github.com/skyzh/tiny-llm/pull/328). Your own runs
+with 0.6B will give different numbers. The value of the course model is that
+you can see and change every part of it, not that it beats MLX.
+
+<a id="historical-lessons-and-week-3"></a>
+
+## Older Week 2 Material
+
+An earlier version of Week 2 had seven days in a different order. Those
+lessons still open at their old addresses, but they are no longer listed in
+the sidebar: some of their commands no longer exist, and their code differs
+from Days 1 to 6. The
+[performance appendix](./appendix-performance.md) still records results from
+that older code, so treat it as history rather than as numbers for this
+checkout.
+
+Week 2 also had five days until recently, with the decode matvec inside Day 2
+and a second, preallocated cache checkpoint called `capacity-cache` on Day 1.
+The old addresses of the five-day Days 3 to 5 now open the matching chapter.
+`capacity-cache` still works as another name for `kv-cache`, and the old test
+numbering still runs with
+`pdm run test --week 2 --day N --legacy-week2-days`. If you copied a day's
+tests under the old numbering, refresh them with
+`pdm run copy-test --week 2 --day N --force` before running the new day.
+
+## After Week 2
+
+[Week 3](./week3-overview.md) starts from the dense cached model you finish
+here and turns it into a server: continuous batching, chunked prefill, paged
+K/V storage, and attention that reads pages directly.
 
 {{#include copyright.md}}

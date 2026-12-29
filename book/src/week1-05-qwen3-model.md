@@ -6,10 +6,10 @@ Model-level tests require the corresponding model files. Start with the default 
 only if you want to test them as well:
 
 ```bash
-hf download Qwen/Qwen3-0.6B-MLX-4bit
+pdm run hf download Qwen/Qwen3-0.6B-MLX-4bit
 # Optional larger models:
-hf download Qwen/Qwen3-1.7B-MLX-4bit
-hf download Qwen/Qwen3-4B-MLX-4bit
+pdm run hf download Qwen/Qwen3-1.7B-MLX-4bit
+pdm run hf download Qwen/Qwen3-4B-MLX-4bit
 ```
 
 The deterministic checkpoint tests do not need downloaded model files. The default 0.6B model is required for the final
@@ -47,8 +47,8 @@ Qwen3 uses the following Transformer block structure:
 output
 ```
 
-Read `head_dim` independently from the model configuration rather than deriving it from `hidden_size` and the number of
-attention heads. Match the reference block's output dtype.
+Pass the block's own `head_dim` argument to attention rather than computing `hidden_size // num_attention_heads`; in
+Qwen3 the two can differ. The test compares your block with mlx-lm's Qwen3 block, including its output dtype.
 
 Run the tests for this task with:
 
@@ -166,7 +166,7 @@ Run the tests for this task with:
 
 ```bash
 # The required 0.6B integration check exercises Task 3; download it if it is not already cached.
-hf download Qwen/Qwen3-0.6B-MLX-4bit
+pdm run hf download Qwen/Qwen3-0.6B-MLX-4bit
 pdm run test --week 1 --day 5 -- -k task_3
 ```
 

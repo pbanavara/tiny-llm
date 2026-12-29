@@ -2,12 +2,37 @@ import mlx.core as mx
 from extensions_ref import tiny_llm_ext_ref
 from extensions_ref.tiny_llm_ext_ref import _ext as tiny_llm_ext_ref_private
 
+from .attention import _grouped_attention_weights
 from .basics import softmax
 
 
 _NO_ATTENTION_MASK = mx.zeros((1,), dtype=mx.float32)
 
 DENSE_PREFILL_MIN_QUERY = 9
+
+
+def _try_bf16_history_attention(
+    query: mx.array,
+    key: mx.array,
+    value: mx.array,
+    scale: float,
+    mask: mx.array | str | None,
+) -> mx.array | None:
+    # Keep unusual masks on the readable path.
+    explicit_mask = mask if isinstance(mask, mx.array) else None
+    if explicit_mask is not None and explicit_mask.dtype != mx.float32:
+        return None
+    try_scores = getattr(tiny_llm_ext_ref_private, "_try_week2_bf16_history_scores", None)
+    values = getattr(tiny_llm_ext_ref_private, "_week2_bf16_history_values", None)
+    if try_scores is None or values is None:
+        return None
+    scores = try_scores(query, key, value, explicit_mask)
+    if scores is None:
+        return None
+    weights = _grouped_attention_weights(
+        scores * mx.array(scale).astype(mx.float32), mask, query.shape
+    )
+    return values(value, weights).reshape(query.shape)
 
 
 class FastRMSNorm:
@@ -163,6 +188,8 @@ def _prepare_dense_attention_inputs(
     key: mx.array,
     value: mx.array,
     mask: mx.array | str | None,
+    *,
+    batch_mask: bool = False,
 ) -> tuple[mx.array, mx.array, mx.array, mx.array, bool, bool]:
     if query.ndim != 4 or key.ndim != 4 or value.ndim != 4:
         raise ValueError("dense attention expects [B,H,L,D] query, key, and value")
@@ -185,14 +212,15 @@ def _prepare_dense_attention_inputs(
     is_causal = isinstance(mask, str) and mask == "causal"
     has_mask = isinstance(mask, mx.array)
     if has_mask:
+        mask_heads = 1 if batch_mask else num_heads
         mask = mx.broadcast_to(
-            mask, (batch_size, num_heads, query_length, context_length)
+            mask, (batch_size, mask_heads, query_length, context_length)
         )
-        mask = mx.contiguous(
-            mask.astype(mx.float32).reshape(
-                batch_size * num_heads, query_length, context_length
-            )
+        mask = mask.astype(mx.float32).reshape(
+            batch_size * mask_heads, query_length, context_length
         )
+        if not batch_mask:
+            mask = mx.contiguous(mask)
     else:
         mask = _NO_ATTENTION_MASK
     return query, key, value, mask, is_causal, has_mask
@@ -214,10 +242,28 @@ def dense_prefill_attention_mma(
         raise ValueError("tiled dense prefill requires BF16 query/key/value with D=128")
     if query_length < DENSE_PREFILL_MIN_QUERY:
         raise ValueError(f"tiled dense prefill requires L >= {DENSE_PREFILL_MIN_QUERY}")
-    query, key, value, mask, is_causal, has_mask = _prepare_dense_attention_inputs(
-        query, key, value, mask
+    batch_prefill = getattr(
+        tiny_llm_ext_ref_private, "_dense_attention_prefill_mma_batch_mask", None
     )
-    result = tiny_llm_ext_ref_private._dense_attention_prefill_mma(
+    batch_mask = (
+        batch_prefill is not None
+        and mx.default_device().type == mx.gpu
+        and batch_size > 0
+        and num_heads > 1
+        and key.shape[2] > 0
+        and isinstance(mask, mx.array)
+        and mask.shape == (batch_size, 1, query_length, key.shape[2])
+        and mask.dtype in (mx.float32, mx.bfloat16)
+    )
+    query, key, value, mask, is_causal, has_mask = _prepare_dense_attention_inputs(
+        query, key, value, mask, batch_mask=batch_mask
+    )
+    prefill = (
+        batch_prefill
+        if batch_mask
+        else tiny_llm_ext_ref_private._dense_attention_prefill_mma
+    )
+    result = prefill(
         query,
         key,
         value,
@@ -229,3 +275,68 @@ def dense_prefill_attention_mma(
         num_kv_heads,
     )
     return result.reshape(expected_shape)
+
+
+def decode_attention_online(query, key, value, scale, mask=None):
+    if (
+        query.ndim != 4
+        or key.ndim != 4
+        or value.ndim != 4
+        or query.shape[-2:] != (1, 128)
+        or any(a.dtype != mx.bfloat16 for a in (query, key, value))
+    ):
+        raise ValueError("online decode requires single-token BF16 D128 inputs")
+    batch, heads, length, dim = query.shape
+    kv_heads, context = key.shape[1:3]
+    if (
+        batch <= 0
+        or heads <= 0
+        or kv_heads <= 0
+        or heads % kv_heads
+        or key.shape != value.shape
+        or key.shape[0] != batch
+        or key.shape[-1] != dim
+    ):
+        raise ValueError("incompatible online GQA shapes")
+    causal = isinstance(mask, str)
+    if causal and mask != "causal":
+        raise ValueError("unsupported online decode mask")
+    has_mask = isinstance(mask, mx.array)
+    if has_mask:
+        mask = mx.contiguous(
+            mx.broadcast_to(mask, (batch, heads, 1, context))
+            .astype(mx.float32)
+            .reshape(batch * heads, 1, context)
+        )
+    elif mask is None or causal:
+        mask = _NO_ATTENTION_MASK
+    else:
+        raise ValueError("unsupported online decode mask type")
+    # Keep the bounded cache's padded row strides; only the small query is copied.
+    query = mx.contiguous(query.reshape(batch * heads, 1, dim))
+    key = key.reshape(batch * kv_heads, context, dim)
+    value = value.reshape(batch * kv_heads, context, dim)
+    return tiny_llm_ext_ref_private._decode_attention_online(
+        query, key, value, mask, scale, causal, has_mask, heads, kv_heads
+    ).reshape(batch, heads, 1, dim)
+
+
+def _qk_norm_rope4(x: mx.array, rope: FastRoPE, offset=0) -> mx.array:
+    batch_size = x.shape[0]
+    if isinstance(offset, int):
+        offset = mx.full((batch_size,), offset, dtype=mx.int32)
+    elif isinstance(offset, list):
+        if len(offset) != batch_size:
+            raise ValueError("FastRoPE needs one offset per batch row")
+        offset = mx.array(offset, dtype=mx.int32)
+    elif offset.ndim == 0:
+        offset = mx.broadcast_to(offset.astype(mx.int32), (batch_size,))
+    elif offset.shape != (batch_size,):
+        raise ValueError("FastRoPE needs one offset per batch row")
+    return tiny_llm_ext_ref_private._qk_norm_rope4(
+        x,
+        mx.contiguous(offset.astype(mx.int32)),
+        rope.dims,
+        rope.base,
+        rope.traditional,
+    )
