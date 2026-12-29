@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Optional
+from .attention import causal_mask
 
 import mlx.core as mx
 
@@ -55,6 +56,7 @@ class BatchingKvCache(TinyKvCache):
     def __init__(self, max_active_requests: int, max_seq_len: int | None = None):
         self.max_active_requests = max_active_requests
         self.max_seq_len = max_seq_len
+        self.kv_caches : list[TinyKvCache | None] = [None] * max_active_requests
 
     def update_and_fetch(
         self,
@@ -63,7 +65,39 @@ class BatchingKvCache(TinyKvCache):
         mask_length: int | None = None,
         mask: mx.array | str | None = None,
     ) -> tuple[mx.array, mx.array, int, Optional[mx.array]]:
-        pass
+        B, H, L, D = keys.shape
+        fetched = [None] * B
+        for i in range(B):
+            if self.kv_caches[i] is not None:
+                k_i, v_i, _, _ = self.kv_caches[i].update_and_fetch(keys[i:i+1], values[i:i+1])
+                fetched[i] = (k_i, v_i)      # each is (1, H, S_i, D)
+
+        S = max((k.shape[2] for k, _ in filter(None, fetched)), default=L)
+
+        # Pass 2: left-pad every row to S, build its mask row.
+        key_rows, value_rows, mask_rows = [], [], []
+        for i in range(B):
+            if fetched[i] is None:                                   # idle slot
+                key_rows.append(mx.zeros((1, H, S, D), dtype=keys.dtype))
+                value_rows.append(mx.zeros((1, H, S, D), dtype=values.dtype))
+                mask_rows.append(mx.full((1, 1, L, S), -mx.inf, dtype=mx.float32))
+                continue
+            k_i, v_i = fetched[i]
+            pad = S - k_i.shape[2]                                   # empty columns on the left
+            key_rows.append(mx.pad(k_i, [(0, 0), (0, 0), (pad, 0), (0, 0)]))
+            value_rows.append(mx.pad(v_i, [(0, 0), (0, 0), (pad, 0), (0, 0)]))
+            row_mask = mx.concatenate(
+                [mx.full((L, pad), -mx.inf, dtype=mx.float32),            # padding: never attend
+                causal_mask(L, k_i.shape[2], dtype=mx.float32)],         # real tokens: causal
+                axis=1,
+            )
+            mask_rows.append(row_mask.reshape(1, 1, L, S))
+
+        return (mx.concatenate(key_rows, axis=0),
+                mx.concatenate(value_rows, axis=0),
+                None,
+                mx.concatenate(mask_rows, axis=0))
+
 
     def update_and_fetch_paged(
         self,
@@ -75,11 +109,13 @@ class BatchingKvCache(TinyKvCache):
         pass
 
     def add_request(self, prefilled: TinyKvCache, id: int):
-        pass
+        self.kv_caches[id] = prefilled
 
     def remove_request(self, id: int):
-        pass
-
+        if self.kv_caches[id] is None:
+            raise ValueError(f"slot {id} is already empty")
+        self.kv_caches[id].release()
+        self.kv_caches[id] = None
 
 class TinyKvFullCache(TinyKvCache):
     def __init__(self, capacity: int | None = None, growth_step: int = 256):

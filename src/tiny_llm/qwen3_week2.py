@@ -181,7 +181,7 @@ class Qwen3MultiHeadAttention:
         k = mx.swapaxes(k, 2, 1)
         v = mx.swapaxes(v, 2, 1)
 
-        k, v, _, _ = cache.update_and_fetch(k, v)
+        k, v, _, mask = cache.update_and_fetch(k, v, mask_length=L, mask=mask)
         can_tiled_prefill = (
             L >= DENSE_PREFILL_MIN_QUERY
             and self.head_dim == 128
@@ -427,7 +427,8 @@ class Qwen3ModelWeek2:
                 f"expected {len(self.layers_inner)} layer caches, got {len(cache)}"
             )
         for i, layer_cache in enumerate(cache):
-            if layer_cache.offset != offset:
+            cache_offset = getattr(layer_cache, "offset", None)
+            if cache_offset is not None and cache_offset != offset:
                 raise ValueError(
                     f"offset {offset} disagrees with layer {i} cache offset {layer_cache.offset}"
                 )

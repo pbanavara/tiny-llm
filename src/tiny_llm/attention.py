@@ -83,6 +83,7 @@ def scaled_dot_product_attention_grouped(
     if mask == "causal":
         mask = causal_mask(query.shape[-2], key.shape[-2], dtype=query.dtype)
     elif mask is not None:
+        mask = mx.broadcast_to(mask, (*query.shape[:-2], query.shape[-2], key.shape[-2]))  # B, Hq, L, S
         mask = mx.reshape(mask, (*mask.shape[:-3], H, num_repeats, mask.shape[-2], mask.shape[-1]))
     out = scaled_dot_product_attention_simple(q_proj, k_proj, v_proj, scale=scale, mask=mask)
     out = mx.reshape(out, (*query.shape[:-3], h_q, query.shape[-2], query.shape[-1]))
