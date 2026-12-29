@@ -1,4 +1,5 @@
 import mlx.core as mx
+from extensions import tiny_llm_ext
 from extensions.tiny_llm_ext import _ext as tiny_llm_ext_private
 
 
@@ -17,7 +18,11 @@ class FastRMSNorm:
         }
 
     def __call__(self, x: mx.array) -> mx.array:
-        pass
+        key = "register_cached" if x.shape[-1] <=4096 else "fixed_width_fallback"
+        self.dispatch_counts[key] += 1
+        return tiny_llm_ext.rms_norm(
+            mx.contiguous(x), mx.contiguous(self.weight.astype(x.dtype)), self.eps
+        )
 
 
 class FastRoPE:
@@ -28,14 +33,27 @@ class FastRoPE:
         base: int = 10000,
         traditional: bool = False,
     ):
-        pass
+        self.dims = dims
+        self.seq_len = seq_len
+        self.base = base
+        self.traditional = traditional
 
     def __call__(self, x: mx.array, offset: int | list[int] | mx.array = 0) -> mx.array:
-        pass
+        B = x.shape[0]
+        if isinstance(offset, int):
+            offset = mx.full((B,), offset, dtype=mx.int32)
+        elif isinstance(offset, list):
+            if len(offset) != B:
+                raise ValueError("FastRoPE needs one offset per batch row")
+            offset = mx.array(offset, dtype=mx.int32)
+        else:
+            offset = offset.astype(mx.int32)
+        return tiny_llm_ext.rope(mx.contiguous(x), mx.contiguous(offset),
+                                 self.dims, float(self.base), self.traditional) 
 
 
 def swiglu(gate: mx.array, up: mx.array) -> mx.array:
-    pass
+    return tiny_llm_ext.swiglu(mx.contiguous(gate), mx.contiguous(up))
 
 
 def scaled_dot_product_attention(

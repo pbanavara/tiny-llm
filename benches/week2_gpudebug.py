@@ -97,12 +97,20 @@ def package_manifest(package: Path) -> tuple[str, int, int]:
     total_bytes = 0
     for candidate in sorted(package.rglob("*"), key=lambda path: path.as_posix()):
         if candidate.is_symlink():
-            raise ValueError(f"trace package contains symlink: {candidate.name}")
-        if not candidate.is_file():
+            # Metal deduplicates identical buffers as links to another file in
+            # the same package. Accept only those; anything else could escape.
+            target = candidate.resolve(strict=True)
+            if not target.is_relative_to(package) or not target.is_file():
+                raise ValueError(
+                    f"trace package contains symlink outside the package: {candidate.name}"
+                )
+        elif not candidate.is_file():
             continue
         resolved = candidate.resolve(strict=True)
         try:
-            relative = resolved.relative_to(package)
+            resolved.relative_to(package)
+            # Record the member's own path, so a link and its target stay distinct.
+            relative = candidate.relative_to(package)
         except ValueError as exc:
             raise ValueError("trace package member escapes package root") from exc
         if ".." in relative.parts:

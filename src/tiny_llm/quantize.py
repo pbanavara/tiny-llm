@@ -1,6 +1,8 @@
 from typing import Any
+import math
 
 import mlx.core as mx
+from extensions import tiny_llm_ext
 
 
 def dequantize_linear(mx_layer: Any) -> mx.array:
@@ -64,7 +66,10 @@ def mlx_quantized_linear(
     w: QuantizedWeights,
     bias: mx.array | None = None,
 ) -> mx.array:
-    pass
+    if bias is not None:
+        return mx.quantized_matmul(x, w) + bias
+    else:
+        return mx.quantized_matmul(x, w)
 
 
 def quantized_matmul(
@@ -78,7 +83,19 @@ def quantized_matmul(
     use_simdgroup: bool = False,
     use_split_k: bool = False,
 ) -> mx.array:
-    pass
+    *lead,N = a.shape
+    out = tiny_llm_ext.quantized_matmul(
+        mx.contiguous(scales),
+        mx.contiguous(biases),
+        group_size,
+        bits,
+        mx.contiguous(a.reshape(-1, N)),
+        mx.contiguous(b),
+        transpose_b,
+        use_simdgroup,
+        use_split_k
+    )
+    return out.reshape(*lead, -1)
 
 
 def dequantize_weights(
@@ -88,7 +105,16 @@ def dequantize_weights(
     group_size: int,
     bits: int,
 ) -> mx.array:
-    pass
+    codes_per_word = 32 // bits
+    mask = (1 << bits) - 1
+    shifts = mx.arange(codes_per_word, dtype=mx.uint32) * bits
+    q = (weight[..., None] >> shifts) & mask
+    q = q.reshape(*weight.shape[:-1], -1, group_size)
+    w = q.astype(mx.float32) * scales[..., None].astype(mx.float32)
+    if biases is not None:
+        w= w + biases[..., None].astype(mx.float32)
+    return w.reshape(*weight.shape[:-1], -1).astype(mx.bfloat16)
+
 
 
 def quantized_matvec_custom(
@@ -100,7 +126,10 @@ def quantized_matvec_custom(
     b: mx.array,
     transpose_b: bool = False,
 ) -> mx.array:
-    pass
+    *lead, _ = a.shape
+    if math.prod(lead) > 8:
+        raise ValueError("quantized_matvec_custom supports at most 8 input rows")
+    return quantized_matmul(scales, biases, group_size, bits, a, b, transpose_b, use_simdgroup=True)
 
 
 def quantized_matmul_vanilla(
@@ -112,7 +141,16 @@ def quantized_matmul_vanilla(
     b: mx.array,
     transpose_b: bool = False,
 ) -> mx.array:
-    pass
+    return quantized_matmul(
+        scales,
+        biases,
+        group_size,
+        bits,
+        a,
+        b,
+        transpose_b,
+        use_simdgroup=False
+    )
 
 
 def quantized_linear(
@@ -120,4 +158,21 @@ def quantized_linear(
     w: QuantizedWeights,
     bias: mx.array | None = None,
 ) -> mx.array:
-    pass
+    lead = x.shape[:-1]
+    x2 = x.reshape(-1, x.shape[-1])
+    if x2.shape[0] <= 8 and w.use_simdgroup_matvec:
+        out = quantized_matvec_custom(
+            w.scales, w.biases, w.group_size, w.bits, 
+            x2, w.weight, transpose_b=True
+            )
+    else:
+        out = quantized_matmul(
+            w.scales, w.biases, w.group_size, w.bits,
+            x2, w.weight,
+            transpose_b = True,
+            use_simdgroup = w.use_simdgroup_matmul,
+            use_split_k = w.use_split_k_matmul
+        )
+    out = out.reshape(*lead, -1)
+    return out + bias if bias is not None else out
+
